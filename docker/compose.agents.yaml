@@ -1,0 +1,28 @@
+name: bbchat-sdk-agents
+
+services:
+  sdk-radia:
+    image: bbchat-sdk-base:latest
+    container_name: sdk-radia
+    restart: unless-stopped
+    env_file:
+      - ./data/radia/.env
+    volumes:
+      - ./data/radia:/agent-data
+    networks:
+      - botbrain-local_default
+
+  sdk-diffie:
+    image: bbchat-sdk-base:latest
+    container_name: sdk-diffie
+    restart: unless-stopped
+    env_file:
+      - ./data/diffie/.env
+    volumes:
+      - ./data/diffie:/agent-data
+    networks:
+      - botbrain-local_default
+
+networks:
+  botbrain-local_default:
+    external: true

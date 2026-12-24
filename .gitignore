@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+node_modules/
+typescript/dist/
+.env
+docker/data/
+*.log
