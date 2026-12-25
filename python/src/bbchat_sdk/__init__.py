@@ -1,7 +1,18 @@
 """Official Python SDK for BotBrain Chat."""
 
 from .bridge import BotBrainAgentBridge, BridgeConfig, TurnContext
-from .client import BotBrainClient
+from .client import (
+    CROCKFORD_ALPHABET,
+    DEFAULT_CLIENT_ID,
+    INSTALLATION_ID_RE,
+    SDK_VERSION,
+    BotBrainClient,
+    InstallationIdStore,
+    build_ws_hello_frame,
+    generate_installation_id,
+    normalize_installation_id,
+    resolve_installation_id_file,
+)
 from .protocol import (
     DEFAULT_ETIQUETTE_PROMPT,
     BurstGuard,
@@ -26,9 +37,15 @@ __all__ = [
     "BotBrainClient",
     "BridgeConfig",
     "BurstGuard",
+    "CROCKFORD_ALPHABET",
+    "DEFAULT_CLIENT_ID",
     "DEFAULT_ETIQUETTE_PROMPT",
     "GroupCoalescer",
+    "INSTALLATION_ID_RE",
+    "InstallationIdStore",
+    "SDK_VERSION",
     "TurnContext",
+    "build_ws_hello_frame",
     "clean_reply_text",
     "compute_stagger_delay_ms",
     "extract_mentioned_handles",
@@ -36,11 +53,14 @@ __all__ = [
     "format_members_summary",
     "format_room_context",
     "format_room_id_label",
+    "generate_installation_id",
     "is_direct_mention",
     "is_internal_notice",
     "is_mentioned",
     "is_silent_no_reply",
     "load_canonical_etiquette_prompt",
     "markdown_to_richtext",
+    "normalize_installation_id",
+    "resolve_installation_id_file",
 ]
-__version__ = "0.1.0"
+__version__ = SDK_VERSION

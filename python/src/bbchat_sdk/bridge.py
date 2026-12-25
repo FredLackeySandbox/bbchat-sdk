@@ -71,6 +71,9 @@ class BridgeConfig:
     max_burst_replies: int = 4
     history_limit: int = 15
     reply_mode: str = "thread"
+    client_name: str | None = None
+    installation_id: str | None = None
+    installation_id_file: str | None = None
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> BridgeConfig:
@@ -95,6 +98,9 @@ class BridgeConfig:
             max_burst_replies=max(0, int(e.get("BBCHAT_MAX_BURST_REPLIES", "4"))),
             history_limit=max(1, int(e.get("BBCHAT_HISTORY_LIMIT", "15"))),
             reply_mode="channel" if str(e.get("BBCHAT_REPLY_MODE", "thread")).lower() == "channel" else "thread",
+            client_name=str(e.get("BBCHAT_CLIENT_NAME", "")).strip() or None,
+            installation_id=str(e.get("BBCHAT_INSTALLATION_ID", "")).strip() or None,
+            installation_id_file=str(e.get("BBCHAT_INSTALLATION_ID_FILE", "")).strip() or None,
         )
 
 
@@ -107,7 +113,13 @@ class BotBrainAgentBridge:
     def __init__(self, config: BridgeConfig, handler: AgentHandler) -> None:
         self.cfg = config
         self.handler = handler
-        self.client = BotBrainClient(config.bbchat_url, config.bbchat_token)
+        self.client = BotBrainClient(
+            config.bbchat_url,
+            config.bbchat_token,
+            client_name=config.client_name,
+            installation_id=config.installation_id,
+            installation_id_file=config.installation_id_file,
+        )
 
     async def run(self) -> None:
         self_user: dict[str, str] = {}
@@ -581,7 +593,16 @@ class BotBrainAgentBridge:
                     async with websockets.connect(self.client.ws_url(last_seq), ping_interval=20, ping_timeout=20) as ws:
                         active_ws = ws
                         attempt = 0
-                        _log("INFO", "BotBrain Chat WebSocket live", {"handle": f"@{self_user['handle']}", "afterSeq": last_seq})
+                        await ws.send(json.dumps(self.client.ws_hello_frame()))
+                        _log(
+                            "INFO",
+                            "BotBrain Chat WebSocket live",
+                            {
+                                "handle": f"@{self_user['handle']}",
+                                "afterSeq": last_seq,
+                                "installationId": self.client.installation_id,
+                            },
+                        )
                         async for raw in ws:
                             if stop_event.is_set():
                                 break

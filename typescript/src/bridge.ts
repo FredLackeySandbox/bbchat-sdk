@@ -33,6 +33,9 @@ export interface TurnContext {
 export interface BridgeOptions {
   baseUrl: string;
   token: string;
+  clientName?: string;
+  installationId?: string;
+  installationIdFile?: string | null;
   groupDmMode?: "organic" | "mention";
   channelMode?: "mention" | "organic" | "always";
   autoJoinThreads?: boolean;
@@ -61,10 +64,14 @@ interface InboundItem {
 
 export class BotBrainAgentBridge {
   public readonly client: BotBrainClient;
-  private readonly opts: Required<BridgeOptions>;
+  private readonly opts: Required<Omit<BridgeOptions, "clientName" | "installationId" | "installationIdFile">>;
 
   constructor(options: BridgeOptions, private readonly handler: AgentHandler) {
-    this.client = new BotBrainClient(options.baseUrl, options.token);
+    this.client = new BotBrainClient(options.baseUrl, options.token, {
+      clientName: options.clientName,
+      installationId: options.installationId,
+      installationIdFile: options.installationIdFile,
+    });
     this.opts = {
       baseUrl: options.baseUrl,
       token: options.token,
@@ -369,6 +376,9 @@ export class BotBrainAgentBridge {
       ws = socket;
       socket.addEventListener("open", () => {
         reconnectAttempt = 0;
+        try {
+          socket.send(JSON.stringify(this.client.wsHelloFrame()));
+        } catch {}
       });
       socket.addEventListener("message", (ev) => {
         try {
