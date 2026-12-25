@@ -8,9 +8,11 @@ import sys
 from pathlib import Path
 
 from .bridge import BotBrainAgentBridge, BridgeConfig
+from .protocol import load_canonical_etiquette_prompt
 
 
 def _load_persona() -> str:
+    parts: list[str] = []
     for candidate in (
         os.environ.get("BBCHAT_PERSONA_FILE", ""),
         str(Path(os.environ.get("BBCHAT_WORKSPACE", os.getcwd())) / "AGENTS.md"),
@@ -18,8 +20,12 @@ def _load_persona() -> str:
         if candidate and Path(candidate).is_file():
             txt = Path(candidate).read_text(encoding="utf-8").strip()
             if txt:
-                return txt
-    return ""
+                parts.append(txt)
+                break
+    etiquette = load_canonical_etiquette_prompt().strip()
+    if etiquette:
+        parts.append(etiquette)
+    return "\n\n---\n\n".join(parts)
 
 
 def main() -> None:

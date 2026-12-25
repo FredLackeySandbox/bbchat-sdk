@@ -4,6 +4,7 @@ WORKDIR /opt/bbchat-sdk
 
 COPY README.md ./
 COPY python ./python
+COPY skills ./skills
 COPY docker/boot-with-bbchat.sh /usr/local/bin/boot-with-bbchat.sh
 
 RUN chmod +x /usr/local/bin/boot-with-bbchat.sh \
