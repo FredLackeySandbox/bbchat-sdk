@@ -119,6 +119,23 @@ export class BotBrainClient {
     return Array.isArray(raw?.typers) ? raw.typers : [];
   }
 
+  reportOperationalNotice(
+    channelId: string,
+    message: string,
+    opts: { threadRootId?: string | null; category?: string; severity?: string } = {},
+  ): Promise<unknown> {
+    return this.request(
+      "POST",
+      `/v1/channels/${encodeURIComponent(channelId)}/operational-notices`,
+      {
+        thread_root_id: opts.threadRootId ?? null,
+        message: String(message).slice(0, 500),
+        category: opts.category ?? "provider_error",
+        severity: opts.severity ?? "critical",
+      },
+    );
+  }
+
   sendMessage(
     channelId: string,
     text: string,

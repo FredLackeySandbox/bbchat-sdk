@@ -86,6 +86,26 @@ class BotBrainClient:
             return raw["typers"]
         return []
 
+    async def report_operational_notice(
+        self,
+        channel_id: str,
+        message: str,
+        *,
+        thread_root_id: str | None = None,
+        category: str = "provider_error",
+        severity: str = "critical",
+    ) -> dict[str, Any]:
+        return await self.request(
+            "POST",
+            f"/v1/channels/{channel_id}/operational-notices",
+            {
+                "thread_root_id": thread_root_id,
+                "message": str(message)[:500],
+                "category": category,
+                "severity": severity,
+            },
+        )
+
     async def send_message(
         self,
         channel_id: str,

@@ -249,6 +249,16 @@ export class BotBrainAgentBridge {
           isDirect,
           selfUser,
         });
+      } catch (err) {
+        const errText = err instanceof Error ? err.message : String(err);
+        await this.client
+          .reportOperationalNotice(channelId, errText, {
+            threadRootId: targetThread,
+            category: "provider_error",
+            severity: "critical",
+          })
+          .catch(() => {});
+        throw err;
       } finally {
         clearInterval(typingInterval);
         coalescer.markIdle(roomKey);
@@ -262,7 +272,13 @@ export class BotBrainAgentBridge {
         if (!remainingText || isSilentNoReply(remainingText)) return;
         reply = remainingText;
       }
-      if (isSilentNoReply(reply) || isInternalNotice(reply)) return;
+      if (isSilentNoReply(reply)) return;
+      if (isInternalNotice(reply)) {
+        await this.client
+          .reportOperationalNotice(channelId, reply, { threadRootId: targetThread })
+          .catch(() => {});
+        return;
+      }
       if (!isDirect && !burstGuard.allow(roomKey)) return;
 
       const saved = await this.client.sendMessage(channelId, cleanReplyText(reply), {

@@ -389,6 +389,19 @@ class BotBrainAgentBridge:
                 reply = ""
                 try:
                     reply = await self.handler(ctx)
+                except Exception as exc:
+                    err_text = str(exc) or exc.__class__.__name__
+                    try:
+                        await self.client.report_operational_notice(
+                            channel_id,
+                            err_text,
+                            thread_root_id=target_thread,
+                            category="provider_error",
+                            severity="critical",
+                        )
+                    except Exception:
+                        pass
+                    raise
                 finally:
                     typing_task.cancel()
                     coalescer.mark_idle(room_key)
@@ -418,6 +431,14 @@ class BotBrainAgentBridge:
 
                 if is_internal_notice(reply):
                     _log("WARN", "suppressed internal notice", {"channelId": channel_id})
+                    try:
+                        await self.client.report_operational_notice(
+                            channel_id,
+                            reply,
+                            thread_root_id=target_thread,
+                        )
+                    except Exception:
+                        pass
                     return
 
                 cleaned = clean_reply_text(reply)
