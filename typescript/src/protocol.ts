@@ -235,7 +235,7 @@ export function extractMentionedHandles(text: string | null | undefined): string
   return [...seen];
 }
 
-export function isMentioned(
+export function isDirectMention(
   text: string | null | undefined,
   selfHandle: string,
   bodyJson: unknown = null,
@@ -243,20 +243,46 @@ export function isMentioned(
 ): boolean {
   const handles = extractMentionedHandles(text);
   const self = String(selfHandle || "").toLowerCase();
-  if (
-    (self && handles.includes(self)) ||
-    handles.includes("channel") ||
-    handles.includes("here") ||
-    handles.includes("everyone")
-  ) {
-    return true;
-  }
+  if (self && handles.includes(self)) return true;
   if (selfUserId && bodyJson) {
     try {
       if (JSON.stringify(bodyJson).includes(`"user_id":"${selfUserId}"`)) return true;
     } catch {}
   }
   return false;
+}
+
+export function isMentioned(
+  text: string | null | undefined,
+  selfHandle: string,
+  bodyJson: unknown = null,
+  selfUserId = "",
+): boolean {
+  if (isDirectMention(text, selfHandle, bodyJson, selfUserId)) return true;
+  const handles = extractMentionedHandles(text);
+  return handles.includes("channel") || handles.includes("here") || handles.includes("everyone");
+}
+
+export function computeStaggerDelayMs(params: {
+  isDirect: boolean;
+  isDirectMention: boolean;
+  recentlyParticipated?: boolean;
+  minMs?: number;
+  maxMs?: number;
+  recentMinMs?: number;
+  recentMaxMs?: number;
+  random?: () => number;
+}): number {
+  if (params.isDirect || params.isDirectMention) return 0;
+  const rnd = params.random ?? Math.random;
+  if (params.recentlyParticipated) {
+    const lo = Math.max(0, params.recentMinMs ?? 1200);
+    const hi = Math.max(lo, params.recentMaxMs ?? 3500);
+    return Math.round(lo + rnd() * (hi - lo));
+  }
+  const lo = Math.max(0, params.minMs ?? 2000);
+  const hi = Math.max(lo, params.maxMs ?? 10_000);
+  return Math.round(lo + rnd() * (hi - lo));
 }
 
 export function formatRoomIdLabel(channelKind: string, channelId: string, channelName = ""): string {
@@ -288,6 +314,8 @@ export function formatRoomContext(params: {
   threadRootId?: string | null;
   body: string;
   historyLines?: string[];
+  roomUpdateLines?: string[];
+  activeTypers?: string[];
   isBatch?: boolean;
   isSessionInit?: boolean;
   membersUpdated?: boolean;
@@ -319,6 +347,16 @@ export function formatRoomContext(params: {
     lines.push(params.body);
   } else {
     lines.push(params.senderLabel ? `${params.senderLabel}: ${params.body}` : params.body);
+  }
+  if (params.roomUpdateLines?.length) {
+    lines.push("[room activity while you waited]");
+    lines.push(...params.roomUpdateLines);
+    lines.push(
+      "[etiquette check: if a teammate already covered this, react with [[REACT:👍]] or output NO_REPLY instead of repeating them.]",
+    );
+  }
+  if (params.activeTypers?.length) {
+    lines.push(`[currently typing: ${params.activeTypers.join(", ")}]`);
   }
   return lines.join("\n");
 }
@@ -353,15 +391,19 @@ export class GroupCoalescer<T> {
   private readonly busy = new Set<string>();
   private readonly typingHoldMaxMs: number;
   private readonly typingStepMs: number;
-  private readonly isPeerTyping: ((key: string) => boolean) | null;
+  private readonly isPeerTyping: ((key: string) => boolean | Promise<boolean>) | null;
 
   constructor(
     private readonly debounceMs: number,
     private readonly onFlush: (key: string, items: T[]) => void | Promise<void>,
-    opts: { typingHoldMaxMs?: number; typingStepMs?: number; isPeerTyping?: ((key: string) => boolean) | null } = {},
+    opts: {
+      typingHoldMaxMs?: number;
+      typingStepMs?: number;
+      isPeerTyping?: ((key: string) => boolean | Promise<boolean>) | null;
+    } = {},
   ) {
-    this.typingHoldMaxMs = Math.max(this.debounceMs, opts.typingHoldMaxMs ?? 8000);
-    this.typingStepMs = Math.max(25, opts.typingStepMs ?? 1500);
+    this.typingHoldMaxMs = Math.max(this.debounceMs, opts.typingHoldMaxMs ?? 20_000);
+    this.typingStepMs = Math.max(25, opts.typingStepMs ?? 4000);
     this.isPeerTyping = opts.isPeerTyping ?? null;
   }
 
@@ -378,25 +420,28 @@ export class GroupCoalescer<T> {
     }
   }
 
-  push(key: string, item: T, opts: { urgent?: boolean } = {}): void {
-    if (this.debounceMs === 0 && !this.busy.has(key)) {
+  push(key: string, item: T, opts: { urgent?: boolean; delayMs?: number } = {}): void {
+    const requestedDelay = opts.delayMs;
+    if (opts.urgent && !this.busy.has(key) && !this.timers.has(key)) {
+      this.lastFlushAt.set(key, Date.now());
+      void this.onFlush(key, [item]);
+      return;
+    }
+    if (requestedDelay === 0 && this.debounceMs === 0 && !this.busy.has(key)) {
+      this.lastFlushAt.set(key, Date.now());
       void this.onFlush(key, [item]);
       return;
     }
     const now = Date.now();
-    const last = this.lastFlushAt.get(key) ?? 0;
-    const hasPending = this.timers.has(key);
-    if (!this.busy.has(key) && !hasPending && (opts.urgent || now - last >= this.debounceMs)) {
-      this.lastFlushAt.set(key, now);
-      void this.onFlush(key, [item]);
-      return;
-    }
     const buf = this.buffers.get(key) ?? [];
     if (buf.length === 0) this.firstBufferedAt.set(key, now);
     buf.push(item);
     this.buffers.set(key, buf);
     if (!this.busy.has(key)) {
-      this.schedule(key, opts.urgent ? Math.min(250, this.debounceMs) : this.debounceMs);
+      const waitMs = opts.urgent
+        ? Math.min(250, this.debounceMs)
+        : Math.max(0, requestedDelay ?? this.debounceMs);
+      this.schedule(key, waitMs);
     }
   }
 
@@ -404,24 +449,35 @@ export class GroupCoalescer<T> {
     const existing = this.timers.get(key);
     if (existing) clearTimeout(existing);
     const timer = setTimeout(() => {
-      this.timers.delete(key);
-      if (this.busy.has(key)) return;
-      const items = this.buffers.get(key) ?? [];
-      if (items.length === 0) {
+      void (async () => {
+        this.timers.delete(key);
+        if (this.busy.has(key)) return;
+        const items = this.buffers.get(key) ?? [];
+        if (items.length === 0) {
+          this.firstBufferedAt.delete(key);
+          return;
+        }
+        const now = Date.now();
+        const waited = now - (this.firstBufferedAt.get(key) ?? now);
+        let peerTyping = false;
+        if (this.isPeerTyping) {
+          try {
+            peerTyping = Boolean(await this.isPeerTyping(key));
+          } catch {
+            peerTyping = false;
+          }
+        }
+        if (peerTyping && waited < this.typingHoldMaxMs) {
+          const remaining = this.typingHoldMaxMs - waited;
+          const jitteredStep = Math.round(this.typingStepMs * (0.85 + Math.random() * 0.4));
+          this.schedule(key, Math.max(25, Math.min(jitteredStep, remaining)));
+          return;
+        }
+        this.buffers.delete(key);
         this.firstBufferedAt.delete(key);
-        return;
-      }
-      const now = Date.now();
-      const waited = now - (this.firstBufferedAt.get(key) ?? now);
-      if (this.isPeerTyping?.(key) && waited < this.typingHoldMaxMs) {
-        const remaining = this.typingHoldMaxMs - waited;
-        this.schedule(key, Math.max(25, Math.min(this.typingStepMs, remaining)));
-        return;
-      }
-      this.buffers.delete(key);
-      this.firstBufferedAt.delete(key);
-      this.lastFlushAt.set(key, Date.now());
-      void this.onFlush(key, items);
+        this.lastFlushAt.set(key, Date.now());
+        void this.onFlush(key, items);
+      })();
     }, delayMs);
     this.timers.set(key, timer);
   }

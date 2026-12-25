@@ -7,8 +7,10 @@ from bbchat_sdk import (
     BotBrainClient,
     BurstGuard,
     GroupCoalescer,
+    compute_stagger_delay_ms,
     extract_reaction_directive,
     format_room_context,
+    is_direct_mention,
     is_internal_notice,
     is_mentioned,
     is_silent_no_reply,
@@ -29,9 +31,18 @@ class TestPythonSdk(unittest.TestCase):
         self.assertTrue(is_internal_notice("Context compacted."))
         self.assertFalse(is_internal_notice("Spanning tree converged."))
 
+        self.assertTrue(is_direct_mention("Hey @radia", "radia"))
+        self.assertFalse(is_direct_mention("@here check in", "radia"))
         self.assertTrue(is_mentioned("Hey @radia", "radia"))
         self.assertTrue(is_mentioned("@here check in", "radia"))
         self.assertFalse(is_mentioned("Hey @diffie", "radia"))
+
+        self.assertEqual(compute_stagger_delay_ms(is_direct=True, direct_mention=False), 0)
+        self.assertEqual(compute_stagger_delay_ms(is_direct=False, direct_mention=True), 0)
+        self.assertEqual(
+            compute_stagger_delay_ms(is_direct=False, direct_mention=False, rng=lambda: 0.5),
+            6000,
+        )
 
         rt = markdown_to_richtext("*bold* and `code`")
         self.assertTrue(rt["blocks"][0]["inlines"][0]["style"]["bold"])
@@ -46,9 +57,13 @@ class TestPythonSdk(unittest.TestCase):
             participants=["Alice (@alice)", "Radia Perlman (@radia)", "Whitfield Diffie (@diffie)"],
             sender_label="Alice (@alice)",
             body="Morning team!",
+            room_update_lines=["- Whitfield Diffie (@diffie): On it!"],
+            active_typers=["Alice (@alice)"],
             is_session_init=True,
         )
         self.assertIn("[bbchat session: you=Radia Perlman (@radia) | room=group_dm id=ch-1", ctx)
+        self.assertIn("[room activity while you waited]", ctx)
+        self.assertIn("[currently typing: Alice (@alice)]", ctx)
 
         client = BotBrainClient("http://localhost:8080/", "bbpat_test")
         self.assertEqual(client.ws_url(42), "ws://localhost:8080/ws?token=bbpat_test&after_seq=42")
@@ -67,11 +82,14 @@ class TestPythonSdk(unittest.TestCase):
             async def flush(_k: str, items: list[dict[str, str]]) -> None:
                 seen.append(len(items))
 
-            c = GroupCoalescer(40, flush, typing_hold_max_ms=150, typing_step_ms=30, is_peer_typing=lambda _k: typing)
-            c.push("r1", {"id": "1"})
+            async def check_typing(_k: str) -> bool:
+                return typing
+
+            c = GroupCoalescer(40, flush, typing_hold_max_ms=180, typing_step_ms=30, is_peer_typing=check_typing)
+            c.push("r1", {"id": "1"}, urgent=True, delay_ms=0)
             await asyncio.sleep(0.01)
             self.assertEqual(seen, [1])
-            c.push("r1", {"id": "2"})
+            c.push("r1", {"id": "2"}, urgent=False, delay_ms=35)
             await asyncio.sleep(0.07)
             self.assertEqual(seen, [1])
             typing = False

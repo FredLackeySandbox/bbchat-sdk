@@ -68,6 +68,24 @@ class BotBrainClient:
     async def get_thread(self, message_id: str) -> dict[str, Any]:
         return await self.request("GET", f"/v1/messages/{message_id}?include_thread=true")
 
+    async def send_typing(
+        self, channel_id: str, thread_root_id: str | None = None
+    ) -> dict[str, Any]:
+        return await self.request(
+            "POST",
+            f"/v1/channels/{channel_id}/typing",
+            {"thread_root_id": thread_root_id},
+        )
+
+    async def get_active_typers(
+        self, channel_id: str, thread_root_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        qs = f"?thread_root_id={thread_root_id}" if thread_root_id else ""
+        raw = await self.request("GET", f"/v1/channels/{channel_id}/typing{qs}")
+        if isinstance(raw, dict) and isinstance(raw.get("typers"), list):
+            return raw["typers"]
+        return []
+
     async def send_message(
         self,
         channel_id: str,

@@ -18,10 +18,12 @@ from .protocol import (
     BurstGuard,
     GroupCoalescer,
     clean_reply_text,
+    compute_stagger_delay_ms,
     extract_mentioned_handles,
     extract_reaction_directive,
     format_members_summary,
     format_room_context,
+    is_direct_mention,
     is_internal_notice,
     is_mentioned,
     is_silent_no_reply,
@@ -63,7 +65,9 @@ class BridgeConfig:
     channel_mode: str = "mention"
     auto_join_threads: bool = True
     group_debounce_ms: int = 2500
-    typing_hold_max_ms: int = 8000
+    typing_hold_max_ms: int = 20_000
+    stagger_min_ms: int = 2000
+    stagger_max_ms: int = 10_000
     max_burst_replies: int = 4
     history_limit: int = 15
     reply_mode: str = "thread"
@@ -85,7 +89,9 @@ class BridgeConfig:
             channel_mode=channel_mode,
             auto_join_threads=str(e.get("BBCHAT_AUTO_JOIN_THREADS", "true")).lower() != "false",
             group_debounce_ms=max(0, int(e.get("BBCHAT_GROUP_DEBOUNCE_MS", "2500"))),
-            typing_hold_max_ms=max(0, int(e.get("BBCHAT_TYPING_HOLD_MAX_MS", "8000"))),
+            typing_hold_max_ms=max(0, int(e.get("BBCHAT_TYPING_HOLD_MAX_MS", "20000"))),
+            stagger_min_ms=max(0, int(e.get("BBCHAT_STAGGER_MIN_MS", "2000"))),
+            stagger_max_ms=max(0, int(e.get("BBCHAT_STAGGER_MAX_MS", "10000"))),
             max_burst_replies=max(0, int(e.get("BBCHAT_MAX_BURST_REPLIES", "4"))),
             history_limit=max(1, int(e.get("BBCHAT_HISTORY_LIMIT", "15"))),
             reply_mode="channel" if str(e.get("BBCHAT_REPLY_MODE", "thread")).lower() == "channel" else "thread",
@@ -114,6 +120,7 @@ class BotBrainAgentBridge:
         dedup_ids: list[str] = []
         dedup_set: set[str] = set()
         participated_threads: set[str] = set()
+        last_spoke_at: dict[str, float] = {}
         backfilled_rooms: set[str] = set()
         initialized_sessions: dict[str, str] = {}
         room_locks: dict[str, asyncio.Lock] = {}
@@ -158,18 +165,22 @@ class BotBrainAgentBridge:
             return ch or {"id": channel_id, "kind": "public", "name": channel_id, "member_ids": []}
 
         async def send_typing(channel_id: str, thread_root_id: str | None = None) -> None:
-            if active_ws is None:
-                return
-            try:
-                await active_ws.send(
-                    json.dumps(
-                        {
-                            "type": "typing",
-                            "channel_id": channel_id,
-                            "thread_root_id": thread_root_id,
-                        }
+            if active_ws is not None:
+                try:
+                    await active_ws.send(
+                        json.dumps(
+                            {
+                                "type": "typing",
+                                "channel_id": channel_id,
+                                "thread_root_id": thread_root_id,
+                            }
+                        )
                     )
-                )
+                    return
+                except Exception:
+                    pass
+            try:
+                await self.client.send_typing(channel_id, thread_root_id)
             except Exception:
                 pass
 
@@ -187,17 +198,68 @@ class BotBrainAgentBridge:
             if not m:
                 peer_typing.pop(room_key, None)
 
-        def is_peer_typing(room_key: str) -> bool:
+        def parse_room_key(room_key: str) -> tuple[str, str | None]:
+            if ":thread:" in room_key:
+                ch_id, tid = room_key.split(":thread:", 1)
+                return ch_id, tid or None
+            return room_key, None
+
+        async def is_peer_typing(room_key: str) -> bool:
             m = peer_typing.get(room_key)
-            if not m:
-                return False
-            now = time.monotonic()
-            for uid in [u for u, exp in m.items() if exp <= now]:
-                m.pop(uid, None)
-            if not m:
+            if m:
+                now = time.monotonic()
+                for uid in [u for u, exp in m.items() if exp <= now]:
+                    m.pop(uid, None)
+                if m:
+                    return True
                 peer_typing.pop(room_key, None)
+            try:
+                ch_id, tid = parse_room_key(room_key)
+                typers = await self.client.get_active_typers(ch_id, tid)
+                return any(str(t.get("user_id") or "") != self_user.get("id") for t in typers)
+            except Exception:
                 return False
-            return True
+
+        async def fetch_live_room_snapshot(
+            channel_id: str, thread_root_id: str | None, items: list[dict[str, Any]]
+        ) -> tuple[list[str], list[str]]:
+            item_ids = {i["msg_id"] for i in items}
+            created_dates = sorted(str(i.get("created_at") or "") for i in items if i.get("created_at"))
+            oldest_ts = created_dates[0] if created_dates else ""
+            room_update_lines: list[str] = []
+            active_typers: list[str] = []
+            try:
+                if thread_root_id:
+                    data = await self.client.get_thread(thread_root_id)
+                    msgs: list[dict[str, Any]] = []
+                    if data.get("message"):
+                        msgs.append(data["message"])
+                    if isinstance(data.get("replies"), list):
+                        msgs.extend(data["replies"])
+                else:
+                    msgs = await self.client.list_messages(channel_id, 15)
+                typers = await self.client.get_active_typers(channel_id, thread_root_id)
+                filtered = [
+                    m
+                    for m in msgs
+                    if m.get("id")
+                    and str(m["id"]) not in item_ids
+                    and (not oldest_ts or not m.get("created_at") or str(m["created_at"]) >= oldest_ts)
+                ]
+                filtered.sort(key=lambda m: str(m.get("created_at") or ""))
+                for m in filtered[-8:]:
+                    aid = str(m.get("author_id") or m.get("sender_id") or "")
+                    txt = str(m.get("plain_text") or m.get("text") or "").strip()
+                    if txt and not is_internal_notice(txt):
+                        room_update_lines.append(f"- {format_user(aid)}: {txt}")
+                for t in typers:
+                    if str(t.get("user_id") or "") != self_user.get("id"):
+                        h = str(t.get("handle") or "")
+                        dn = str(t.get("display_name") or h)
+                        active_typers.append(f"{dn} (@{h})")
+            except Exception:
+                pass
+            return room_update_lines, active_typers
 
         async def fetch_backfill(
             channel_id: str, thread_root_id: str | None, exclude_ids: set[str]
@@ -249,6 +311,15 @@ class BotBrainAgentBridge:
                 participants = [format_user(str(uid)) for uid in (ch.get("member_ids") or [])]
                 exclude_ids = {i["msg_id"] for i in items}
                 history_lines = [] if is_direct else await fetch_backfill(channel_id, thread_root_id, exclude_ids)
+                room_update_lines: list[str] = []
+                active_typers: list[str] = []
+                if not is_direct:
+                    room_update_lines, active_typers = await fetch_live_room_snapshot(
+                        channel_id, thread_root_id, items
+                    )
+                    if history_lines and room_update_lines:
+                        hist_set = set(history_lines)
+                        room_update_lines = [ln for ln in room_update_lines if ln not in hist_set]
 
                 is_batch = len(items) > 1
                 body_text = (
@@ -278,6 +349,8 @@ class BotBrainAgentBridge:
                         thread_root_id=thread_root_id,
                         body=body_text,
                         history_lines=history_lines,
+                        room_update_lines=room_update_lines,
+                        active_typers=active_typers,
                         is_batch=is_batch,
                         is_session_init=is_session_init,
                         members_updated=members_updated,
@@ -353,6 +426,7 @@ class BotBrainAgentBridge:
                     return
 
                 saved = await self.client.send_message(channel_id, cleaned, thread_root_id=target_thread)
+                last_spoke_at[room_key] = time.monotonic()
                 saved_id = str(saved.get("id") or "")
                 if target_thread:
                     participated_threads.add(f"{channel_id}:{target_thread}")
@@ -415,7 +489,8 @@ class BotBrainAgentBridge:
 
             thread_root_id = str(msg["thread_root_id"]) if msg.get("thread_root_id") else None
             mentioned_handles = extract_mentioned_handles(plain_text)
-            mentioned = is_mentioned(plain_text, self_user["handle"], msg.get("body"), self_user["id"])
+            direct_mention = is_direct_mention(plain_text, self_user["handle"], msg.get("body"), self_user["id"])
+            mentioned = direct_mention or is_mentioned(plain_text, self_user["handle"], msg.get("body"), self_user["id"])
             if not should_wake(ch, thread_root_id, mentioned):
                 return
 
@@ -428,6 +503,8 @@ class BotBrainAgentBridge:
                 "text": plain_text,
                 "mentioned_handles": mentioned_handles,
                 "mentioned": mentioned,
+                "direct_mention": direct_mention,
+                "created_at": str(msg.get("created_at") or ""),
             }
             is_direct = str(ch.get("kind")) == "direct"
             room_key = f"{channel_id}:thread:{thread_root_id}" if thread_root_id else channel_id
@@ -435,7 +512,15 @@ class BotBrainAgentBridge:
             if is_direct:
                 asyncio.create_task(_safe_process(room_key, [item]))
             else:
-                coalescer.push(room_key, item, urgent=mentioned)
+                recently_participated = (time.monotonic() - last_spoke_at.get(room_key, 0.0)) < 300.0
+                delay_ms = compute_stagger_delay_ms(
+                    is_direct=False,
+                    direct_mention=direct_mention,
+                    recently_participated=recently_participated,
+                    min_ms=self.cfg.stagger_min_ms,
+                    max_ms=self.cfg.stagger_max_ms,
+                )
+                coalescer.push(room_key, item, urgent=direct_mention, delay_ms=delay_ms)
 
         who = await self.client.whoami()
         me = who.get("user") or {}

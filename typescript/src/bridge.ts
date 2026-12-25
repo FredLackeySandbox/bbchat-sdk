@@ -3,10 +3,12 @@ import {
   BurstGuard,
   GroupCoalescer,
   cleanReplyText,
+  computeStaggerDelayMs,
   extractMentionedHandles,
   extractReactionDirective,
   formatMembersSummary,
   formatRoomContext,
+  isDirectMention,
   isInternalNotice,
   isMentioned,
   isSilentNoReply,
@@ -36,6 +38,8 @@ export interface BridgeOptions {
   autoJoinThreads?: boolean;
   groupDebounceMs?: number;
   typingHoldMaxMs?: number;
+  staggerMinMs?: number;
+  staggerMaxMs?: number;
   maxBurstReplies?: number;
   replyMode?: "thread" | "channel";
 }
@@ -51,6 +55,8 @@ interface InboundItem {
   text: string;
   mentionedHandles: string[];
   mentioned: boolean;
+  directMention: boolean;
+  createdAt: string;
 }
 
 export class BotBrainAgentBridge {
@@ -66,7 +72,9 @@ export class BotBrainAgentBridge {
       channelMode: options.channelMode ?? "mention",
       autoJoinThreads: options.autoJoinThreads ?? true,
       groupDebounceMs: options.groupDebounceMs ?? 2500,
-      typingHoldMaxMs: options.typingHoldMaxMs ?? 8000,
+      typingHoldMaxMs: options.typingHoldMaxMs ?? 20_000,
+      staggerMinMs: options.staggerMinMs ?? 2000,
+      staggerMaxMs: options.staggerMaxMs ?? 10_000,
       maxBurstReplies: options.maxBurstReplies ?? 4,
       replyMode: options.replyMode ?? "thread",
     };
@@ -84,6 +92,7 @@ export class BotBrainAgentBridge {
     const channelsById = new Map<string, BotBrainChannel>();
     const dedupIds = new Set<string>();
     const participatedThreads = new Set<string>();
+    const lastSpokeAt = new Map<string, number>();
     const initializedSessions = new Map<string, string>();
     const roomQueues = new Map<string, Promise<void>>();
     const peerTyping = new Map<string, Map<string, number>>();
@@ -110,20 +119,71 @@ export class BotBrainAgentBridge {
       try {
         if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: "typing", channel_id: channelId, thread_root_id: threadRootId }));
+        } else {
+          void this.client.sendTyping(channelId, threadRootId).catch(() => {});
         }
       } catch {}
     };
 
-    const isPeerTyping = (roomKey: string) => {
+    const parseRoomKey = (roomKey: string): { channelId: string; threadRootId: string | null } => {
+      const idx = roomKey.indexOf(":thread:");
+      if (idx === -1) return { channelId: roomKey, threadRootId: null };
+      return { channelId: roomKey.slice(0, idx), threadRootId: roomKey.slice(idx + 8) || null };
+    };
+
+    const isPeerTyping = async (roomKey: string): Promise<boolean> => {
       const m = peerTyping.get(roomKey);
-      if (!m) return false;
-      const now = Date.now();
-      for (const [uid, exp] of m.entries()) if (exp <= now) m.delete(uid);
-      if (m.size === 0) {
+      if (m) {
+        const now = Date.now();
+        for (const [uid, exp] of m.entries()) if (exp <= now) m.delete(uid);
+        if (m.size > 0) return true;
         peerTyping.delete(roomKey);
+      }
+      try {
+        const { channelId, threadRootId } = parseRoomKey(roomKey);
+        const typers = await this.client.getActiveTypers(channelId, threadRootId);
+        return typers.some((t) => String(t.user_id) !== selfUser.id);
+      } catch {
         return false;
       }
-      return true;
+    };
+
+    const fetchLiveRoomSnapshot = async (
+      channelId: string,
+      threadRootId: string | null,
+      items: InboundItem[],
+    ): Promise<{ roomUpdateLines: string[]; activeTypers: string[] }> => {
+      const itemIds = new Set(items.map((i) => i.msgId));
+      const oldestCreatedAt = items.map((i) => i.createdAt).filter(Boolean).sort()[0] || "";
+      let roomUpdateLines: string[] = [];
+      let activeTypers: string[] = [];
+      try {
+        const [msgs, typers] = await Promise.all([
+          threadRootId
+            ? this.client.getThread(threadRootId).then((d) => [
+                ...(d?.message ? [d.message] : []),
+                ...(Array.isArray(d?.replies) ? d.replies : []),
+              ])
+            : this.client.listMessages(channelId, 15),
+          this.client.getActiveTypers(channelId, threadRootId).catch(() => []),
+        ]);
+        const recent = msgs
+          .filter((m) => m?.id && !itemIds.has(String(m.id)))
+          .filter((m) => !oldestCreatedAt || !m.created_at || String(m.created_at) >= oldestCreatedAt)
+          .sort((a, b) => String(a.created_at || "").localeCompare(String(b.created_at || "")));
+        roomUpdateLines = recent
+          .slice(-8)
+          .map((m) => {
+            const txt = String(m.plain_text || m.text || "").trim();
+            if (!txt || isInternalNotice(txt)) return "";
+            return `- ${formatUser(String(m.author_id || m.sender_id || ""))}: ${txt}`;
+          })
+          .filter(Boolean);
+        activeTypers = typers
+          .filter((t) => String(t.user_id) !== selfUser.id)
+          .map((t) => `${t.display_name || t.handle} (@${t.handle})`);
+      } catch {}
+      return { roomUpdateLines, activeTypers };
     };
 
     const processBatch = async (roomKey: string, items: InboundItem[]) => {
@@ -136,6 +196,10 @@ export class BotBrainAgentBridge {
       const targetThread = isAnyDm
         ? latest.threadRootId
         : latest.threadRootId || (this.opts.replyMode === "thread" ? latest.msgId : null);
+
+      const { roomUpdateLines, activeTypers } = isDirect
+        ? { roomUpdateLines: [], activeTypers: [] }
+        : await fetchLiveRoomSnapshot(channelId, latest.threadRootId, items);
 
       const participants = (ch.member_ids || []).map((id) => formatUser(String(id)));
       const isBatch = items.length > 1;
@@ -158,6 +222,8 @@ export class BotBrainAgentBridge {
             mentionedHandles: allMentions,
             threadRootId: latest.threadRootId,
             body: bodyText,
+            roomUpdateLines,
+            activeTypers,
             isBatch,
             isSessionInit,
             membersUpdated: !isSessionInit && prevSig !== membersSig,
@@ -202,6 +268,7 @@ export class BotBrainAgentBridge {
       const saved = await this.client.sendMessage(channelId, cleanReplyText(reply), {
         threadRootId: targetThread,
       });
+      lastSpokeAt.set(roomKey, Date.now());
       if (targetThread) participatedThreads.add(`${channelId}:${targetThread}`);
       else if (saved?.id) participatedThreads.add(`${channelId}:${saved.id}`);
       if (saved?.id) void this.client.markRead(channelId, saved.id).catch(() => {});
@@ -242,7 +309,8 @@ export class BotBrainAgentBridge {
       if (memberIds.length > 0 && !memberIds.includes(selfUser.id)) return;
       const threadRootId = msg.thread_root_id ? String(msg.thread_root_id) : null;
       const mentionedHandles = extractMentionedHandles(text);
-      const mentioned = isMentioned(text, selfUser.handle, msg.body, selfUser.id);
+      const directMention = isDirectMention(text, selfUser.handle, msg.body, selfUser.id);
+      const mentioned = directMention || isMentioned(text, selfUser.handle, msg.body, selfUser.id);
       const wake =
         ch.kind === "direct" ||
         mentioned ||
@@ -261,9 +329,22 @@ export class BotBrainAgentBridge {
         text,
         mentionedHandles,
         mentioned,
+        directMention,
+        createdAt: String(msg.created_at || ""),
       };
-      if (ch.kind === "direct") void enqueueRoom(roomKey, () => processBatch(roomKey, [item]));
-      else coalescer.push(roomKey, item, { urgent: mentioned });
+      if (ch.kind === "direct") {
+        void enqueueRoom(roomKey, () => processBatch(roomKey, [item]));
+      } else {
+        const recentlyParticipated = Date.now() - (lastSpokeAt.get(roomKey) ?? 0) < 300_000;
+        const delayMs = computeStaggerDelayMs({
+          isDirect: false,
+          isDirectMention: directMention,
+          recentlyParticipated,
+          minMs: this.opts.staggerMinMs,
+          maxMs: this.opts.staggerMaxMs,
+        });
+        coalescer.push(roomKey, item, { urgent: directMention, delayMs });
+      }
     };
 
     const connect = () => {

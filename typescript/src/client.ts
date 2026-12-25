@@ -27,6 +27,15 @@ export interface BotBrainMessage {
   created_at?: string;
 }
 
+export interface BotBrainActiveTyper {
+  user_id: string;
+  handle: string;
+  display_name: string;
+  thread_root_id?: string | null;
+  started_at?: string;
+  expires_at?: string;
+}
+
 export class BotBrainClient {
   public readonly baseUrl: string;
   public readonly token: string;
@@ -86,6 +95,28 @@ export class BotBrainClient {
       `/v1/channels/${encodeURIComponent(channelId)}/messages?limit=${limit}`,
     );
     return Array.isArray(raw) ? raw : raw.messages || [];
+  }
+
+  getThread(messageId: string): Promise<{ message?: BotBrainMessage; replies?: BotBrainMessage[] }> {
+    return this.request("GET", `/v1/messages/${encodeURIComponent(messageId)}?include_thread=true`);
+  }
+
+  sendTyping(channelId: string, threadRootId: string | null = null): Promise<unknown> {
+    return this.request("POST", `/v1/channels/${encodeURIComponent(channelId)}/typing`, {
+      thread_root_id: threadRootId,
+    });
+  }
+
+  async getActiveTypers(
+    channelId: string,
+    threadRootId: string | null = null,
+  ): Promise<BotBrainActiveTyper[]> {
+    const qs = threadRootId ? `?thread_root_id=${encodeURIComponent(threadRootId)}` : "";
+    const raw = await this.request<{ typers?: BotBrainActiveTyper[] }>(
+      "GET",
+      `/v1/channels/${encodeURIComponent(channelId)}/typing${qs}`,
+    );
+    return Array.isArray(raw?.typers) ? raw.typers : [];
   }
 
   sendMessage(
